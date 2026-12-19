@@ -27,7 +27,6 @@ import { randomUUID } from "node:crypto";
 import { config } from "../config";
 import { toAmount } from "../lib/money";
 import {
-  getExecutorLowBalanceXlm,
   getFriendbotUrl,
   getNetworkPassphrase,
   isTestnetLike,
@@ -39,19 +38,6 @@ const getExecutorSecretKey = (): string | undefined => config.executorSecretKey 
 const getPollIntervalMs = (): number => {
   const configured = Number(process.env.SUBSCRIPTION_EXECUTOR_POLL_INTERVAL_MS);
   return Number.isFinite(configured) && configured > 0 ? configured : 60_000;
-};
-
-/**
- * How often the executor re-reads its own XLM balance while running (#670).
- * Defaults to 10 minutes so fee drain surfaces in `/health/executor` before
- * charges start failing, without adding an RPC call to every 60s tick.
- */
-const DEFAULT_BALANCE_REFRESH_INTERVAL_MS = 10 * 60_000;
-const getBalanceRefreshIntervalMs = (): number => {
-  const configured = Number(process.env.SUBSCRIPTION_EXECUTOR_BALANCE_REFRESH_INTERVAL_MS);
-  return Number.isFinite(configured) && configured > 0
-    ? configured
-    : DEFAULT_BALANCE_REFRESH_INTERVAL_MS;
 };
 
 /**
@@ -230,8 +216,6 @@ function errorCauseMessage(error: unknown): string {
 export class SubscriptionExecutor {
   private keypair: Keypair | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
-  private balanceTimer: ReturnType<typeof setInterval> | null = null;
-  private wasLowBalance = false;
   public running = false;
 
   start(): void {
@@ -250,7 +234,6 @@ export class SubscriptionExecutor {
     const pollIntervalMs = getPollIntervalMs();
     const expectedIntervalMs =
       Number(process.env.SUBSCRIPTION_EXECUTOR_EXPECTED_INTERVAL_MS) || pollIntervalMs * 3;
-    const balanceRefreshIntervalMs = getBalanceRefreshIntervalMs();
     executorHealth.markEnabled(expectedIntervalMs);
 
     // #279: make sure the executor can pay fees before the first charge is due.
@@ -262,17 +245,6 @@ export class SubscriptionExecutor {
       });
     });
 
-    // #670: periodically re-read the executor's XLM balance while running so
-    // fee drain flips `lowBalance` (and degrades health) instead of freezing
-    // at the boot-time reading forever.
-    this.balanceTimer = setInterval(() => {
-      void this.refreshExecutorBalance().catch((error) => {
-        log("error", "SubscriptionExecutor balance refresh failed", {
-          error: errorMessage(error),
-        });
-      });
-    }, balanceRefreshIntervalMs);
-
     this.timer = setInterval(() => {
       void this.tick();
     }, pollIntervalMs);
@@ -281,7 +253,6 @@ export class SubscriptionExecutor {
       executorAddress: this.keypair.publicKey(),
       pollIntervalMs,
       expectedIntervalMs,
-      balanceRefreshIntervalMs,
     });
   }
 
@@ -329,51 +300,13 @@ export class SubscriptionExecutor {
     }
 
     const balanceXlm = await this.getExecutorBalanceXlm(publicKey);
-    this.recordExecutorBalance(publicKey, balanceXlm);
+    executorHealth.setBalance(balanceXlm);
     if (balanceXlm != null) {
       log("info", "Executor account balance", {
         executorAddress: publicKey,
         balanceXlm,
       });
     }
-  }
-
-  /**
-   * Re-reads the executor account's XLM balance and updates `executorHealth`
-   * (#670). On a transient RPC failure (`null`), leaves the last known balance
-   * and `balanceCheckedAt` intact so operators can see staleness instead of
-   * losing the previous reading.
-   */
-  async refreshExecutorBalance(): Promise<void> {
-    const keypair = this.keypair;
-    if (!keypair) return;
-    if (networkReset.getState().status === "reset_detected") return;
-
-    const publicKey = keypair.publicKey();
-    const balanceXlm = await this.getExecutorBalanceXlm(publicKey);
-    if (balanceXlm == null) return;
-
-    this.recordExecutorBalance(publicKey, balanceXlm);
-  }
-
-  private recordExecutorBalance(publicKey: string, balanceXlm: string | null): void {
-    executorHealth.setBalance(balanceXlm);
-    if (balanceXlm == null) return;
-
-    const thresholdXlm = getExecutorLowBalanceXlm();
-    const isLow = Number(balanceXlm) < thresholdXlm;
-    if (isLow && !this.wasLowBalance) {
-      log("warn", "Executor XLM balance is below low-balance threshold", {
-        executorAddress: publicKey,
-        balanceXlm,
-        thresholdXlm,
-      });
-      Sentry.captureMessage("Executor XLM balance is below low-balance threshold", {
-        level: "warning",
-        extra: { executorAddress: publicKey, balanceXlm, thresholdXlm },
-      });
-    }
-    this.wasLowBalance = isLow;
   }
 
   /**
@@ -410,11 +343,6 @@ export class SubscriptionExecutor {
       clearInterval(this.timer);
       this.timer = null;
     }
-    if (this.balanceTimer) {
-      clearInterval(this.balanceTimer);
-      this.balanceTimer = null;
-    }
-    this.wasLowBalance = false;
   }
 
   /**

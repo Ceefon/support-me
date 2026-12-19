@@ -36,12 +36,10 @@ export interface ExecutorHealthReport {
   // charges all failed must not look healthy just because the tick itself
   // completed without throwing.
   lastRun: ExecutorRunHealth | null;
-  // Executor account funding (#279, #670): XLM balance from the account's
-  // ledger entry, timestamp of the last successful read so staleness is
-  // visible, plus a lowBalance flag against EXECUTOR_LOW_BALANCE_XLM so an
+  // Executor account funding (#279): XLM balance from the account's ledger
+  // entry, plus a lowBalance flag against EXECUTOR_LOW_BALANCE_XLM so an
   // operator sees a starved fee wallet before charges start failing.
   balanceXlm: string | null;
-  balanceCheckedAt: string | null;
   lowBalance: boolean;
   recentCharges: {
     successCount: number;
@@ -76,7 +74,6 @@ class ExecutorHealthTracker {
   private expectedIntervalMs = DEFAULT_EXPECTED_INTERVAL_MS;
   private recentOutcomes: ChargeOutcome[] = [];
   private balanceXlm: string | null = null;
-  private balanceCheckedAt: number | null = null;
   private currentRunSuccessCount = 0;
   private currentRunFailureCount = 0;
   private lastRun: ExecutorRunHealth | null = null;
@@ -95,10 +92,9 @@ class ExecutorHealthTracker {
     this.startedAt = null;
   }
 
-  /** Records the executor account's XLM balance (null when unreadable) and read time (#670). */
-  setBalance(balanceXlm: string | null, at = Date.now()): void {
+  /** Records the executor account's XLM balance (null when unreadable). */
+  setBalance(balanceXlm: string | null): void {
     this.balanceXlm = balanceXlm;
-    this.balanceCheckedAt = balanceXlm != null ? at : null;
   }
 
   runStarted(): void {
@@ -150,7 +146,6 @@ class ExecutorHealthTracker {
     this.expectedIntervalMs = DEFAULT_EXPECTED_INTERVAL_MS;
     this.recentOutcomes = [];
     this.balanceXlm = null;
-    this.balanceCheckedAt = null;
     this.currentRunSuccessCount = 0;
     this.currentRunFailureCount = 0;
     this.lastRun = null;
@@ -174,9 +169,6 @@ class ExecutorHealthTracker {
   getHealth(now = Date.now()): ExecutorHealthReport {
     const reference = this.lastRunAt ?? this.startedAt;
     const msSinceLastRun = reference != null ? now - reference : null;
-    const lowBalanceThresholdXlm = getExecutorLowBalanceXlm();
-    const lowBalance =
-      this.balanceXlm != null && Number(this.balanceXlm) < lowBalanceThresholdXlm;
 
     let status: ExecutorHealthReport["status"];
     if (!this.enabled) {
@@ -188,13 +180,14 @@ class ExecutorHealthTracker {
       // nothing successfully. Reporting `ok` here kept uptime monitors green
       // while no subscription was actually being charged (#500).
       status = "unhealthy";
-    } else if (this.lastRun?.status === "degraded" || lowBalance) {
+    } else if (this.lastRun?.status === "degraded") {
       status = "degraded";
     } else {
       status = "ok";
     }
 
     const outcomes = [...this.recentOutcomes];
+    const lowBalanceThresholdXlm = getExecutorLowBalanceXlm();
     return {
       status,
       enabled: this.enabled,
@@ -207,9 +200,8 @@ class ExecutorHealthTracker {
       msSinceLastRun,
       lastRun: this.lastRun ? { ...this.lastRun } : null,
       balanceXlm: this.balanceXlm,
-      balanceCheckedAt:
-        this.balanceCheckedAt != null ? new Date(this.balanceCheckedAt).toISOString() : null,
-      lowBalance,
+      lowBalance:
+        this.balanceXlm != null && Number(this.balanceXlm) < lowBalanceThresholdXlm,
       recentCharges: {
         successCount: outcomes.filter((o) => o.status === "success").length,
         failureCount: outcomes.filter((o) => o.status === "failure").length,

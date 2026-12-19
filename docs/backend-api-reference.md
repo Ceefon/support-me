@@ -848,7 +848,7 @@ Get a creator's goals.
 **Auth Required:** No
 
 **Query Parameters:**
-- `status` (optional): Filter by status - `ACTIVE`, `COMPLETED`, or `EXPIRED` (`EXPIRED` is a manual closed status set via `PUT /api/goals/:id`; goals are not automatically expired)
+- `status` (optional): Filter by status - `ACTIVE`, `COMPLETED`, or `EXPIRED`
 
 **Response:**
 ```json
